@@ -185,3 +185,40 @@ def test_newbook_diagnostic_summary_keeps_missing_values_explicit() -> None:
     assert "api_status=200" in summary
     assert "api_response_ms=1234" in summary
     assert "request_failure=none" in summary
+
+
+def test_siteminder_requires_correct_hotel_and_valid_booking_page() -> None:
+    import pytest
+
+    base = "https://book-directonline.com/properties/galaxytekapodirect"
+    galaxy = Hotel("galaxy-boutique", "Galaxy Boutique Hotel", "siteminder", base,
+                   check_in=date(2027, 2, 5), check_out=date(2027, 2, 6))
+    validate = DirectWebsiteProvider._validate_siteminder
+    validate(galaxy, base, "Galaxy Boutique Hotel\nNo rooms available")
+    for url, text in [
+        ("https://book-directonline.com/404", "Galaxy Boutique Hotel\nNo rooms available"),
+        (base, "No rooms found"),
+        (base, "Galaxy Boutique Hotel\n403 Forbidden\nNot available"),
+        (base + "?checkInDate=2027-02-07", "Galaxy Boutique Hotel"),
+    ]:
+        with pytest.raises(RuntimeError):
+            validate(galaxy, url, text)
+
+
+def test_guesty_requires_dated_listing_data_and_stable_identity(tmp_path: Path) -> None:
+    import pytest
+
+    provider = DirectWebsiteProvider(settings(tmp_path))
+
+    def parse(data):
+        return provider._guesty_result(hotel(), "https://example.com/", data, 2)
+
+    assert parse({"results": [], "pagination": {"total": 0}}).status == "unavailable"
+    for data in [{}, {"results": []}, {"results": [], "pagination": {"total": 1}}]:
+        with pytest.raises(RuntimeError):
+            parse(data)
+    row = {"_id": "room1", "title": "Lakeview Tekapo Studio", "accommodates": 2,
+           "prices": {"currency": "NZD"}, "totalPrice": 450}
+    assert parse({"results": [row], "pagination": {"total": 1}}).offers[0].identity == "room1"
+    with pytest.raises(RuntimeError):
+        parse({"results": [dict(row, isRecommended=True)], "pagination": {"total": 1}})

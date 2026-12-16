@@ -1,4 +1,15 @@
 export async function dispatchBrowserValidation(env, payload, fetcher = fetch) {
+  return dispatch(env, "lakewatch-browser-check", payload, fetcher);
+}
+
+export function dispatchHealth(env, scheduledAt, fetcher = fetch) {
+  return dispatch(env, "lakewatch-health", {
+    scheduled_at: scheduledAt.toISOString(),
+    control: scheduledAt.getUTCHours() === 1,
+  }, fetcher);
+}
+
+async function dispatch(env, type, payload, fetcher) {
   if (env.SHADOW_MODE === "true") return false;
   if (!env.GITHUB_TOKEN) {
     throw new Error("GITHUB_TOKEN is not configured");
@@ -17,7 +28,7 @@ export async function dispatchBrowserValidation(env, payload, fetcher = fetch) {
         "x-github-api-version": "2022-11-28",
       },
       body: JSON.stringify({
-        event_type: "lakewatch-browser-check",
+        event_type: type,
         client_payload: payload,
       }),
     },

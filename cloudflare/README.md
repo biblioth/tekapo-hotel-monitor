@@ -1,7 +1,7 @@
 # LakeWatch Cloudflare sensor
 
 This Worker is LakeWatch's high-frequency state owner. It runs without a
-personal computer, checks five verified first-party booking APIs every five
+personal computer, checks six stay targets every five
 minutes, persists observations and the confirmed state in D1, asks a targeted
 GitHub Actions Playwright job to validate candidate inventory, and delivers
 confirmed alerts through Cloudflare Queues.
@@ -9,6 +9,7 @@ confirmed alerts through Cloudflare Queues.
 The direct adapters are:
 
 - Ranginui — STAah property inventory
+- Lakeview Tekapo — Guesty listings for the configured dates and guest count
 - Grand Suites — Ibex room inventory
 - Peppers Bluewater — Accor GraphQL availability
 - The Hermitage booking system — `MFQQ` and `MFQSS` family rooms for
@@ -19,8 +20,10 @@ disabled because the configured one-night stay requires a minimum two-night
 booking. Disabled entries are excluded from both the Cloudflare sensor and the
 legacy manual fallback.
 
-Lakeview Wix and Galaxy's SiteMinder endpoint remain browser-only. The Worker
-dispatches one targeted browser job for each of them hourly. All hotel and stay
+Galaxy uses hourly SiteMinder browser checks. Lakeview falls back to a browser
+reading Guesty listing JSON when the direct query fails. A blank response is never
+treated as sold out. Hermitage stores JSON diagnostics (codes, total, matched)
+in sensor_observations.message, keeping filtered rooms out of offers and alerts. All hotel and stay
 configuration now lives in the repository-level `hotels.json` file.
 
 ## State and notification flow
@@ -145,7 +148,7 @@ the fallback must remain active for an extended period.
 - A failed cycle is closed as `error`; any cycle left `running` for more than 15
   minutes is automatically recovered by the next sensor run and exposed by
   `/health` and the daily summary.
-- The first failure backs off that hotel for 15 minutes, the second for 30
+- Booking requests retry a timeout once. A failed check then backs off that hotel for 15 minutes, the second for 30
   minutes, and later consecutive failures for at most one hour. A cycle that
   skips any backed-off hotel is marked `partial` instead of `success`.
 - Candidate validation dispatches are retried after 15 minutes.
@@ -153,18 +156,21 @@ the fallback must remain active for an extended period.
 - Browser-only hotels run hourly; direct API hotels do not receive an hourly
   full-browser pass.
 - Browser-only callbacks carry the originating sensor cycle ID, so a retried
-  GitHub job cannot record the same observation twice. Eventless callbacks are
-  rejected for direct-API hotels.
+  GitHub job cannot record the same observation twice. The only eventless
+  callback for an API target is a Guesty fallback from a known sensor cycle less
+  than five minutes old without a newer snapshot.
 - A D1-based daily summary is queued at 00:07 Asia/Shanghai.
 - Observations, completed events, deliveries, and cycles are retained for 90
   days.
 - `/health` reports sensor, browser-only, validation, and notification health.
   It returns HTTP 503 when a direct sensor is in error backoff, the latest cycle
   skipped a hotel, or the sensor is stale. In active mode it also fails if
-  either browser-only hotel has not reported for 150 minutes, validation is
+  Galaxy is in error or has not reported for 150 minutes, validation is
   stuck for 45 minutes, notification delivery is stuck for two hours, or no
   notification channel is configured. Shadow mode intentionally checks only
   the sensor path.
-- GitHub's `Cloudflare health watchdog` probes `/health` hourly from outside
-  Cloudflare. A non-200 response fails the workflow and preserves the response
+- Cloudflare dispatches the GitHub health workflow at minute 17. The GitHub
+  schedule at minute 27 remains independent. At 01:17 UTC the workflow also
+  probes up to two future Tuesdays with no callback, storage or alert secrets.
+  Two failed probes fail the controls job. No positive result produces a warning. A non-200 response fails the workflow and preserves the response
   as an artifact, so a total Worker/Cron outage is still externally visible.

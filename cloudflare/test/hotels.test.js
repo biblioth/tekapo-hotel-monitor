@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 
 import { BROWSER_ONLY_HOTELS, HOTELS, hotelByKey } from "../src/hotels.js";
 
-test("shared hotel configuration routes five API watches and two browser hotels", () => {
-  assert.equal(HOTELS.length, 5);
-  assert.deepEqual([...BROWSER_ONLY_HOTELS].sort(), ["galaxy-boutique", "lakeview-tekapo"]);
+test("shared hotel configuration routes six API watches and one browser hotel", () => {
+  assert.equal(HOTELS.length, 6);
+  assert.deepEqual([...BROWSER_ONLY_HOTELS].sort(), ["galaxy-boutique"]);
   assert.equal(hotelByKey("tasman-hahei-beach"), null);
   const hermitage = HOTELS.filter((hotel) => hotel.key.startsWith("hermitage-mt-cook-"));
   assert.deepEqual(

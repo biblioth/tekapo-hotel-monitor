@@ -18,8 +18,9 @@
   {
     "key": "lakeview-tekapo",
     "name": "Lakeview Tekapo",
-    "engine": "lakeview_wix",
-    "booking_url": "https://www.lakeviewtekapo.com/book-online",
+    "engine": "guesty",
+    "sensor": { "engine": "guesty" },
+    "booking_url": "https://lakeviewtekapolimited.guestybookings.com/en/properties",
     "room_names": ["Lakeview Tekapo Studio"],
     "aliases": [],
     "check_in": "2027-02-05",

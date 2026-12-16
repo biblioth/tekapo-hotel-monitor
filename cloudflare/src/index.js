@@ -1,10 +1,11 @@
 import { checkAccor } from "./adapters/accor.js";
 import { checkAgilysys } from "./adapters/agilysys.js";
+import { checkGuesty } from "./adapters/guesty.js";
 import { checkIbex } from "./adapters/ibex.js";
 import { checkNewbook } from "./adapters/newbook.js";
 import { checkStaah } from "./adapters/staah.js";
 import { backoffDecision } from "./backoff.js";
-import { dispatchBrowserValidation } from "./github.js";
+import { dispatchBrowserValidation, dispatchHealth } from "./github.js";
 import { BROWSER_ONLY_HOTELS, HOTELS, hotelByKey } from "./hotels.js";
 import { unknown } from "./http.js";
 import {
@@ -42,6 +43,7 @@ import {
 const ADAPTERS = {
   accor: checkAccor,
   agilysys: checkAgilysys,
+  guesty: checkGuesty,
   ibex: checkIbex,
   newbook: checkNewbook,
   staah: checkStaah,
@@ -187,6 +189,7 @@ export async function runSensorCycle(env, scheduledAt, fetcher = fetch) {
   let unknownCount = 0;
   let eventCount = 0;
   let skippedCount = 0;
+  let deferredCount = 0;
   try {
     const results = await mapWithConcurrency(HOTELS, 3, async (hotel) => {
       const decision = await hotelCheckDecision(env.DB, hotel.key, new Date(startedAt));
@@ -207,6 +210,19 @@ export async function runSensorCycle(env, scheduledAt, fetcher = fetch) {
       try {
         observation = await ADAPTERS[hotel.engine](hotel, fetcher);
       } catch (error) {
+        if (hotel.engine === "guesty" && env.SHADOW_MODE !== "true") {
+          // The public endpoint sometimes returns HTTP 200 with no body outside the
+          // booking site. A successful dispatch is not an availability observation.
+          try {
+            await dispatchBrowserValidation(env, {
+              reason: "guesty-fallback", hotel_key: hotel.key, cycle_id: cycleId,
+            }, fetcher);
+            deferredCount++;
+            return { hotelKey: hotel.key, status: "deferred", event: null };
+          } catch (dispatchError) {
+            console.error("Guesty fallback dispatch failed", String(dispatchError));
+          }
+        }
         observation = unknown(error instanceof Error ? error.message : String(error));
       }
       const durationMs = Date.now() - hotelClock;
@@ -262,6 +278,7 @@ export async function runSensorCycle(env, scheduledAt, fetcher = fetch) {
       skippedCount,
       eventCount,
       recoveredCycleCount,
+      deferredCount,
       validationDispatchCount,
       watchdogDispatchCount,
       notificationEnqueueCount,
@@ -381,7 +398,7 @@ export async function runDailySummary(env, scheduledAt = new Date()) {
     .all();
 
   const total = Number(cycles?.total || 0);
-  const unknowns = Number(cycles?.unknowns || 0);
+  const unknowns = (failures.results || []).reduce((sum, row) => sum + Number(row.count), 0);
   const changes = Number(events?.changes || 0);
   const notified = Number(events?.notified || 0);
   const coverage = dailyCycleCoverage(day, cycles);
@@ -487,7 +504,9 @@ export async function receiveValidation(request, env) {
     });
   } else {
     const hotelKey = String(body.hotel_key);
-    if (!BROWSER_ONLY_HOTELS.includes(hotelKey)) {
+    const guestyFallback = hotelByKey(hotelKey)?.engine === "guesty" &&
+      body.reason === "guesty-fallback";
+    if (!guestyFallback && !BROWSER_ONLY_HOTELS.includes(hotelKey)) {
       return validationError("Eventless callbacks are restricted to browser-only hotels");
     }
     const hotel = hotelByKey(hotelKey);
@@ -495,6 +514,18 @@ export async function receiveValidation(request, env) {
     const sourceCycleId = body.cycle_id ? String(body.cycle_id).trim() : null;
     if (sourceCycleId && sourceCycleId.length > 160) {
       return validationError("cycle_id exceeds the 160-character limit", 413);
+    }
+    if (guestyFallback) {
+      if (!/^sensor-\d+$/.test(sourceCycleId || "")) return validationError("Missing Guesty source cycle");
+      const source = await env.DB.prepare(
+        `SELECT started_at, (SELECT observed_at FROM sensor_snapshots WHERE hotel_key=?) AS latest
+         FROM sensor_cycles WHERE id=?`,
+      ).bind(hotelKey, sourceCycleId).first();
+      if (!source) return validationError("Unknown Guesty source cycle");
+      if (source.latest >= source.started_at || Date.now() - Date.parse(source.started_at) >= SENSOR_INTERVAL_MS) {
+        return Response.json({ ok: true, result: { ignored: "superseded" }, notificationEnqueueCount: 0 });
+      }
+      observation.message = observation.message || "Guesty browser listings";
     }
     const cycleId = sourceCycleId
       ? `browser-${hotelKey}-${sourceCycleId}`
@@ -591,7 +622,9 @@ export async function health(env) {
       observedAt: row?.observed_at || null,
       consecutiveUnknown,
       nextCheckAt: decision.nextCheckAt,
-      ok: Boolean(row) && consecutiveUnknown === 0,
+      ok: Boolean(row) && consecutiveUnknown === 0 &&
+        now - Date.parse(row.observed_at) >= 0 &&
+        now - Date.parse(row.observed_at) < HEALTH_SENSOR_MAX_AGE_MS,
     };
   });
   const directSensorsHealthy = directSensors.every((entry) => entry.ok);
@@ -606,30 +639,20 @@ export async function health(env) {
     directSensorsHealthy &&
     Number(stale?.cycles || 0) === 0;
   const browserRows = BROWSER_ONLY_HOTELS.length
-    ? await env.DB
-        .prepare(
-          `SELECT hotel_key, MAX(observed_at) AS observed_at
-           FROM sensor_observations
-           WHERE hotel_key IN (${BROWSER_ONLY_HOTELS.map(() => "?").join(",")})
-           GROUP BY hotel_key`,
-        )
-        .bind(...BROWSER_ONLY_HOTELS)
-        .all()
+    ? await env.DB.prepare(
+        `SELECT hotel_key, observed_at, consecutive_unknown FROM sensor_snapshots
+         WHERE hotel_key IN (${BROWSER_ONLY_HOTELS.map(() => "?").join(",")})`,
+      ).bind(...BROWSER_ONLY_HOTELS).all()
     : { results: [] };
-  const browserTimes = new Map(
-    (browserRows.results || []).map((row) => [row.hotel_key, row.observed_at]),
-  );
   const browserOnly = BROWSER_ONLY_HOTELS.map((hotelKey) => {
-    const observedAt = browserTimes.get(hotelKey) || null;
-    const browserAgeMs = observedAt ? now - new Date(observedAt).getTime() : null;
+    const row = browserRows.results.find((item) => item.hotel_key === hotelKey);
+    const observedAt = row?.observed_at || null;
+    const ageMs = observedAt ? now - Date.parse(observedAt) : null;
+    const consecutiveUnknown = Number(row?.consecutive_unknown || 0);
     return {
-      hotelKey,
-      observedAt,
-      ageMs: browserAgeMs,
-      ok:
-        Number.isFinite(browserAgeMs) &&
-        browserAgeMs >= 0 &&
-        browserAgeMs < HEALTH_BROWSER_MAX_AGE_MS,
+      hotelKey, observedAt, ageMs, consecutiveUnknown,
+      ok: Number.isFinite(ageMs) && ageMs >= 0 && ageMs < HEALTH_BROWSER_MAX_AGE_MS &&
+        consecutiveUnknown === 0,
     };
   });
   const shadow = env.SHADOW_MODE === "true";
@@ -732,7 +755,9 @@ async function consumeNotificationBatch(batch, env) {
 export default {
   async scheduled(controller, env, ctx) {
     const scheduledAt = new Date(controller.scheduledTime);
-    if (controller.cron === DAILY_SUMMARY_CRON) {
+    if (controller.cron === "17 * * * *") {
+      ctx.waitUntil(dispatchHealth(env, scheduledAt));
+    } else if (controller.cron === DAILY_SUMMARY_CRON) {
       ctx.waitUntil(runDailySummary(env, scheduledAt));
     } else {
       ctx.waitUntil(runSensorCycle(env, scheduledAt));

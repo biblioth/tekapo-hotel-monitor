@@ -39,11 +39,12 @@ class Offer:
     official: bool = False
     breakfast_included: bool = False
     inclusions: tuple[str, ...] = ()
+    listing_id: str | None = None
 
     @property
     def identity(self) -> str:
         # A newly appearing OTA for an already-bookable room is not a new room release.
-        return normalize_identity(self.room_name)
+        return self.listing_id or normalize_identity(self.room_name)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

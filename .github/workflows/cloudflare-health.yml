@@ -1,19 +1,25 @@
 name: Cloudflare health watchdog
 
 on:
+  repository_dispatch:
+    types: [lakewatch-health]
   schedule:
     - cron: "27 * * * *"
   workflow_dispatch:
+    inputs:
+      control:
+        description: Run isolated availability controls
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: cloudflare-health-watchdog
-  cancel-in-progress: true
-
 jobs:
   health:
+    concurrency:
+      group: cloudflare-health-watchdog
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -50,3 +56,29 @@ jobs:
           name: cloudflare-health-${{ github.run_id }}-${{ github.run_attempt }}
           path: health.json
           retention-days: 30
+
+  controls:
+    if: github.event.client_payload.control == true || inputs.control == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - name: Probe direct booking APIs without production bindings
+        run: node cloudflare/controls.js
+      - name: Probe booking pages without callback or notification credentials
+        if: always()
+        env:
+          CHROMIUM_EXECUTABLE_PATH: /usr/bin/google-chrome
+          BROWSER_RETRIES: "1"
+          BROWSER_TIMEOUT_SECONDS: "45"
+        run: python -m app.availability_controls

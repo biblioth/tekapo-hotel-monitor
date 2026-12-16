@@ -5,7 +5,7 @@ import logging
 import re
 from datetime import date
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from app.config import Settings
 from app.models import Hotel, HotelResult, Offer
@@ -160,7 +160,7 @@ class DirectWebsiteProvider:
     async def _dispatch(self, page: Any, hotel: Hotel) -> HotelResult:
         handlers = {
             "preno": self._check_preno,
-            "lakeview_wix": self._check_lakeview,
+            "guesty": self._check_guesty,
             "ibex": self._check_ibex,
             "siteminder": self._check_siteminder,
             "accor": self._check_accor,
@@ -246,30 +246,48 @@ class DirectWebsiteProvider:
         await day.first.click(force=True)
         await page.wait_for_timeout(250)
 
-    async def _check_lakeview(self, page: Any, hotel: Hotel) -> HotelResult:
-        await self._goto(page, hotel.booking_url)
-        await page.wait_for_timeout(2500)
-        text = await page.locator("body").inner_text()
-        folded = text.casefold()
-        if "lakeview tekapo" not in folded:
-            raise RuntimeError("Lakeview official page did not load its expected content")
-        if "nothing to book right now" in folded:
-            return self._unavailable(hotel, "Official page says there is nothing to book")
-        if re.search(r"\b(book|reserve|availability)\b", text, re.I):
-            offer = Offer(
-                source=hotel.name,
-                room_name=hotel.room_names[0],
-                link=hotel.booking_url,
-                official=True,
-            )
-            return HotelResult(
-                hotel=hotel,
-                status="available",
-                offers=(offer,),
-                property_name=hotel.name,
-                raw_summary={"engine": hotel.engine, "generic_listing": True},
-            )
-        raise RuntimeError("Lakeview page loaded, but its booking state was not recognisable")
+    async def _check_guesty(self, page: Any, hotel: Hotel) -> HotelResult:
+        start, end, adults = self._stay(hotel)
+        stay = {"checkIn": start.isoformat(), "checkOut": end.isoformat(),
+                "minOccupancy": str(adults)}
+        url = f"{hotel.booking_url}?{urlencode(dict(stay, adults=adults))}"
+
+        def matches(response: Any) -> bool:
+            parsed = urlsplit(response.url)
+            fields = parse_qs(parsed.query)
+            return (parsed.hostname == "app.guesty.com"
+                    and parsed.path == "/api/pm-websites-backend/listings"
+                    and response.request.method == "GET"
+                    and all(fields.get(k) == [v] for k, v in stay.items()))
+
+        async with page.expect_response(matches) as pending:
+            await self._goto(page, url)
+        response = await pending.value
+        if not response.ok or urlsplit(page.url).hostname != urlsplit(hotel.booking_url).hostname:
+            raise RuntimeError(f"Guesty listing request failed ({response.status})")
+        return self._guesty_result(hotel, url, await response.json(), adults)
+
+    def _guesty_result(self, hotel: Hotel, url: str, data: dict, adults: int) -> HotelResult:
+        rows = data.get("results")
+        total = data.get("pagination", {}).get("total")
+        if (not isinstance(rows, list) or type(total) is not int or total != len(rows)
+                or data.get("error") or data.get("errors")):
+            raise RuntimeError("Guesty missing or incomplete listing response")
+        if not rows:
+            return self._unavailable(hotel, "Guesty returned zero matches for the requested stay", url)
+        offers = []
+        for row in rows:
+            price = row.get("totalPrice")
+            if (not row.get("_id") or not row.get("title", "").strip() or row.get("isRecommended")
+                    or type(price) not in (int, float) or price <= 0
+                    or row.get("accommodates", 0) < adults
+                    or row.get("prices", {}).get("currency") != "NZD"):
+                raise RuntimeError("Guesty listing lacks a valid price, occupancy or identity")
+            offers.append(Offer(source=hotel.name, room_name=row["title"].strip(), link=url,
+                                price_label=f"NZ$ {price}", price_value=price, official=True,
+                                listing_id=row["_id"]))
+        return HotelResult(hotel=hotel, status="available", offers=tuple(offers),
+                           property_name=hotel.name, message="Guesty dated browser listings")
 
     async def _check_ibex(self, page: Any, hotel: Hotel) -> HotelResult:
         check_in_date, check_out_date, _ = self._stay(hotel)
@@ -312,7 +330,7 @@ class DirectWebsiteProvider:
         if not any(name.casefold() in text.casefold() for name in hotel.room_names):
             await page.reload(wait_until="domcontentloaded")
             await page.wait_for_timeout(4500)
-        return await self._result_from_page(page, hotel, "Galaxy")
+        return await self._result_from_page(page, hotel, "Galaxy Boutique")
 
     async def _check_accor(self, page: Any, hotel: Hotel) -> HotelResult:
         check_in, check_out, adults = self._stay(hotel)
@@ -535,10 +553,28 @@ class DirectWebsiteProvider:
         )
         await cell.first.click(force=True)
 
+    @staticmethod
+    def _validate_siteminder(hotel: Hotel, url: str, text: str) -> None:
+        actual, expected = urlsplit(url), urlsplit(hotel.booking_url)
+        if (actual.hostname != expected.hostname or
+                actual.path.rstrip("/").lower() != expected.path.rstrip("/").lower()):
+            raise RuntimeError(f"SiteMinder unexpected booking path: {actual.path[:100]}")
+        if re.search(r"(?im)^\s*(?:404|403|access denied)\b|page you are looking for does not exist"
+                     r"|verify you are human|just a moment|temporarily unavailable", text):
+            raise RuntimeError("SiteMinder error page or challenge")
+        if "galaxy boutique" not in " ".join(text.casefold().split()):
+            raise RuntimeError("SiteMinder property identity missing")
+        query = parse_qs(actual.query)
+        for field, date_value in (("checkInDate", hotel.check_in), ("checkOutDate", hotel.check_out)):
+            if date_value and field in query and query[field] != [date_value.isoformat()]:
+                raise RuntimeError("SiteMinder changed the requested dates")
+
     async def _result_from_page(
         self, page: Any, hotel: Hotel, expected_marker: str
     ) -> HotelResult:
         text = await page.locator("body").inner_text()
+        if hotel.engine == "siteminder":
+            self._validate_siteminder(hotel, page.url, text)
         offers = self.extract_offers(hotel, text, page.url)
         if offers:
             return HotelResult(

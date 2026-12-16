@@ -1,10 +1,20 @@
-export async function fetchWithTimeout(fetcher, url, options = {}, timeoutMs = 20_000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort("request timeout"), timeoutMs);
-  try {
-    return await fetcher(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
+// Only read-only booking requests use this helper. Never retry dispatch or delivery here.
+export async function fetchWithTimeout(fetcher, url, options = {}, timeoutMs = 12_000) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort("request timeout"), timeoutMs);
+    try {
+      const response = await fetcher(url, { ...options, signal: controller.signal });
+      if (attempt || ![408, 504, 522, 524].includes(response.status)) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      const timeout = controller.signal.aborted || error?.name === "TimeoutError" ||
+        ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"].includes(error?.cause?.code);
+      if (!timeout) throw error;
+      if (attempt) throw new Error("request timeout after retry");
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

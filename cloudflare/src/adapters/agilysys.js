@@ -12,14 +12,22 @@ export function parseAgilysys(data, hotel) {
   if (!Array.isArray(data?.offers)) {
     throw new Error("Agilysys response is missing offers");
   }
-  let roomTypes = data.offers.flatMap((offer) =>
-    Array.isArray(offer.roomTypes) ? offer.roomTypes : [],
-  );
+  let roomTypes = data.offers.flatMap((offer) => {
+    if (!Array.isArray(offer?.roomTypes)) throw new Error("Agilysys missing roomTypes");
+    return offer.roomTypes;
+  });
+  const codeOf = (room) =>
+    String(firstValue(room, ["roomTypeCode", "roomCode", "roomType"]) || "").trim().toUpperCase();
+  const codes = [...new Set(roomTypes.map(codeOf))].sort();
+  let inventory = null;
   if (Array.isArray(hotel.roomCodes) && hotel.roomCodes.length > 0) {
     const allowed = new Set(hotel.roomCodes.map((code) => String(code).toUpperCase()));
-    roomTypes = roomTypes.filter((room) => {
-      const code = firstValue(room, ["roomTypeCode", "roomCode", "roomType"]);
-      return code && allowed.has(String(code).toUpperCase());
+    if (codes.includes("")) throw new Error("Agilysys room code missing");
+    roomTypes = roomTypes.filter((room) => allowed.has(codeOf(room)));
+    // Only diagnostics go into observation.message. Events see filtered offers only.
+    inventory = JSON.stringify({
+      source: "agilysys", codes, total: codes.length,
+      matched: codes.filter((code) => allowed.has(code)).length,
     });
   }
   const offers = roomTypes.map((room, index) => {
@@ -44,7 +52,7 @@ export function parseAgilysys(data, hotel) {
       "amount",
     ]);
     return {
-      identity: String(firstValue(room, ["roomTypeCode", "roomCode", "id"]) || `${roomName}-${index}`),
+      identity: String(codeOf(room) || room.id || `${roomName}-${index}`),
       roomName: String(roomName),
       priceLabel: typeof amount === "number" ? `NZ$ ${amount}` : null,
       link: hotel.bookingUrl,
@@ -52,8 +60,8 @@ export function parseAgilysys(data, hotel) {
     };
   });
   return offers.length > 0
-    ? available(offers)
-    : unavailable("Agilysys reports no bookable room types");
+    ? available(offers, inventory)
+    : unavailable(inventory || "Agilysys reports no bookable room types");
 }
 
 export async function checkAgilysys(hotel, fetcher = fetch) {

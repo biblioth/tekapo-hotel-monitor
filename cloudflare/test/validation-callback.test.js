@@ -43,7 +43,7 @@ function request(body) {
 
 function callback(overrides = {}) {
   return {
-    hotel_key: "lakeview-tekapo",
+    hotel_key: "galaxy-boutique",
     cycle_id: "sensor-1790006400000",
     observation: { status: "unavailable", offers: [] },
     ...overrides,
@@ -210,4 +210,29 @@ test("sensor cycles are degraded whenever a hotel is skipped", () => {
     sensorCycleStatus({ checkedCount: 5, unknownCount: 5, skippedCount: 0 }),
     "error",
   );
+});
+
+test("Guesty fallback is bound to a recent cycle, idempotent and cannot overwrite fresher results", async () => {
+  const { db, close } = await database();
+  const env = { DB: db, SHADOW_MODE: "true", VALIDATION_TOKEN: "validation-secret" };
+  try {
+    const hotel_key = "lakeview-tekapo";
+    const body = callback({hotel_key, reason:"guesty-fallback"});
+    const send = input => receiveValidation(request(input),env);
+    assert.equal((await send({...body,reason:"github-manual"})).status,400);
+    assert.equal((await send(body)).status,400);
+    for (const [id,age] of [[body.cycle_id,5000],["sensor-1",360000],["sensor-2",6000]]) {
+      const now = new Date(Date.now()-age).toISOString();
+      await db.prepare("INSERT INTO sensor_cycles(id,scheduled_at,started_at,status) VALUES(?,?,?,'success')")
+        .bind(id,now,now).run();
+    }
+    const stale = await send({...body,cycle_id:"sensor-1"});
+    assert.equal((await stale.json()).result.ignored,"superseded");
+    assert.equal((await send(body)).status,200);
+    await send(body);
+    const late = await send({...body,cycle_id:"sensor-2",observation:{status:"available",offers:[{identity:"new"}]}});
+    assert.equal((await late.json()).result.ignored,"superseded");
+    assert.equal((await db.prepare("SELECT COUNT(*) n FROM sensor_observations").first()).n,1);
+    assert.equal((await db.prepare("SELECT COUNT(*) n FROM sensor_events").first()).n,0);
+  } finally { await close(); }
 });

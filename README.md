@@ -4,7 +4,7 @@
 
 ### 新西兰酒店官网放房监控
 
-云端持续检查 6 家酒店的 7 个目标：5 个官方接口目标每 5 分钟检查，2 家浏览器酒店每小时检查。每家酒店可使用独立入住日期，只在真正出现新房时提醒。
+云端持续检查 6 家酒店的 7 个目标：6 个接口目标每 5 分钟检查，Galaxy 每小时检查。每家酒店可使用独立入住日期，只在真正出现新房时提醒。
 
 [![Tests](https://github.com/biblioth/tekapo-hotel-monitor/actions/workflows/tests.yml/badge.svg)](https://github.com/biblioth/tekapo-hotel-monitor/actions/workflows/tests.yml)
 [![Cloudflare health](https://github.com/biblioth/tekapo-hotel-monitor/actions/workflows/cloudflare-health.yml/badge.svg)](https://github.com/biblioth/tekapo-hotel-monitor/actions/workflows/cloudflare-health.yml)
@@ -38,7 +38,7 @@
 
 | 服务 | 配置 |
 | --- | --- |
-| 频率 | **5 个接口目标每 5 分钟 + 2 家每小时** |
+| 频率 | **6 个接口目标每 5 分钟 + Galaxy 每小时** |
 | 数据源 | **酒店官网 / 官方预订引擎** |
 | 提醒渠道 | **飞书机器人 + PushPlus 微信公众号 + 微信 ClawBot** |
 | 每日简报 | **北京时间每天 00:07** |
@@ -80,7 +80,7 @@ NZ$420 · 免费取消至 2027/2/3
 
 ```mermaid
 flowchart LR
-    A[Cloudflare Cron<br/>每 5 分钟] --> B[5 家官方接口传感器]
+    A[Cloudflare Cron<br/>每 5 分钟] --> B[6 个接口目标]
     B --> C[D1 状态机与 90 天记录]
     C -->|候选房态| D[GitHub Actions<br/>定向 Playwright 复核]
     A -->|每小时| D
@@ -92,9 +92,11 @@ flowchart LR
     C -->|每日 00:07| E
 ```
 
-Cloudflare Worker 负责高频传感、状态比较、日报和通知队列。官方接口出现候选房态时，只启动对应酒店的浏览器复核；Lakeview 和 Galaxy 两家纯浏览器酒店每小时定向检查。D1 是唯一状态源，只有浏览器确认后的变化才能进入通知队列。
+Cloudflare Worker 负责高频传感、状态比较、日报和通知队列。Lakeview 每 5 分钟查询 Guesty。接口异常时，浏览器按相同日期和人数读取官网的房源响应。Galaxy 每小时检查，页面异常或酒店身份不符时标记查询失败。D1 只为已确认的房态变化创建通知。
 
-飞书、PushPlus 公众号和 ClawBot 分别记录投递结果并独立重试，一个渠道失败不会挡住其他渠道。`/health` 会检查传感器新鲜度、浏览器回调、待验证事件和通知积压，GitHub 的外部健康看门狗每小时从 Cloudflare 之外进行探测。
+Hermitage 将筛选前的房型代码、总数和命中数保存在 D1 的查询记录中。只有 MFQQ 和 MFQSS 可以触发提醒。北京时间每天 09:17 通过 GitHub 进行独立的对照日期查询，结果保存在 Actions 日志，不会写入房态或发送通知。
+
+飞书、PushPlus 公众号和 ClawBot 分别记录投递结果并独立重试，一个渠道失败不会挡住其他渠道。`/health` 会检查传感器新鲜度、浏览器回调、待验证事件和通知积压，每小时第 17 分钟由 Cloudflare 触发 GitHub 从外部探测，保留 GitHub 每小时第 27 分钟的独立定时任务作备用。
 
 ## 为什么是免费的
 
