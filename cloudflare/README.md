@@ -159,7 +159,10 @@ the fallback must remain active for an extended period.
   GitHub job cannot record the same observation twice. The only eventless
   callback for an API target is a Guesty fallback from a known sensor cycle less
   than five minutes old without a newer snapshot.
-- A D1-based daily summary is queued at 00:07 Asia/Shanghai.
+- The five-minute sensor cron also queues the previous Shanghai day's summary
+  starting at 00:10. Subsequent ticks that day retry missing work. The queue
+  consumer uses the original scheduled time and D1's unique date/channel key.
+  Existing delivery retries stay separate from report generation.
 - Observations, completed events, deliveries, and cycles are retained for 90
   days.
 - `/health` reports sensor, browser-only, validation, and notification health.

@@ -511,8 +511,8 @@ export async function ensureSummaryDeliveries(
   title,
   createdAt,
 ) {
-  if (!channels.length) return;
-  await db.batch(
+  if (!channels.length) return false;
+  const results = await db.batch(
     channels.map((channel) =>
       db
         .prepare(
@@ -523,6 +523,7 @@ export async function ensureSummaryDeliveries(
         .bind(summaryDate, channel, message, title, createdAt, createdAt),
     ),
   );
+  return results.some(result => result.meta.changes > 0);
 }
 
 export async function pendingSummaryDeliveries(db, staleBefore, limit = 10) {

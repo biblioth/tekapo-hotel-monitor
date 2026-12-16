@@ -56,7 +56,7 @@ const HEALTH_VALIDATION_MAX_AGE_MS = 45 * 60_000;
 const HEALTH_DELIVERY_MAX_AGE_MS = 2 * 60 * 60_000;
 const CYCLE_STALE_MS = 15 * 60_000;
 const RETENTION_DAYS = 90;
-const DAILY_SUMMARY_CRON = "7 16 * * *";
+const DAILY_SUMMARY_DELAY_MS = 10 * 60_000;
 const SENSOR_INTERVAL_MS = 5 * 60_000;
 const DAILY_MIN_COVERAGE_RATIO = 0.95;
 
@@ -145,6 +145,11 @@ async function enqueuePendingNotifications(env) {
       });
     }
   }
+  return enqueued + await enqueuePendingSummaries(env, staleBefore);
+}
+
+async function enqueuePendingSummaries(env, staleBefore) {
+  let enqueued = 0;
   for (const delivery of await pendingSummaryDeliveries(env.DB, staleBefore)) {
     try {
       await env.NOTIFICATION_QUEUE.send({
@@ -353,6 +358,23 @@ export function dailyCycleCoverage(day, cycles = {}) {
   };
 }
 
+// Use the scheduled instant, including for late deliveries across Shanghai midnight.
+// The indexed lookup also catches a missed 00:10 tick on subsequent cycles.
+export async function scheduleDailySummary(env, scheduledAt) {
+  if (env.SHADOW_MODE === "true") return;
+  const day = previousShanghaiDay(scheduledAt);
+  if (scheduledAt.getTime() < Date.parse(day.end) + DAILY_SUMMARY_DELAY_MS) return;
+  const channels = configuredSummaryNotificationChannels(env);
+  if (!channels.length) return;
+  const { results } = await env.DB.prepare(
+    "SELECT channel FROM sensor_summary_deliveries WHERE summary_date=?",
+  ).bind(day.label).all();
+  const existing = new Set(results.map(row => row.channel));
+  if (channels.every(channel => existing.has(channel))) return;
+  // Keep the aggregation and channel fan-out outside the sensor's execution budget.
+  await env.NOTIFICATION_QUEUE.send({ kind: "prepare-summary", scheduledAt: scheduledAt.toISOString() });
+}
+
 export async function runDailySummary(env, scheduledAt = new Date()) {
   if (env.SHADOW_MODE === "true") return { status: "shadow-skipped" };
   const day = previousShanghaiDay(scheduledAt);
@@ -438,7 +460,7 @@ export async function runDailySummary(env, scheduledAt = new Date()) {
   }
   const message = lines.join("\n");
   const channels = configuredSummaryNotificationChannels(env);
-  await ensureSummaryDeliveries(
+  const inserted = await ensureSummaryDeliveries(
     env.DB,
     day.label,
     channels,
@@ -446,7 +468,9 @@ export async function runDailySummary(env, scheduledAt = new Date()) {
     lines.slice(0, 2).join("｜").slice(0, 80),
     new Date().toISOString(),
   );
-  const notificationEnqueueCount = await enqueuePendingNotifications(env);
+  if (!inserted) return { status: "duplicate", date: day.label };
+  const staleBefore = new Date(Date.now() - DELIVERY_REQUEUE_MS).toISOString();
+  const notificationEnqueueCount = await enqueuePendingSummaries(env, staleBefore);
   return { status: "queued", date: day.label, channels, notificationEnqueueCount, message };
 }
 
@@ -697,6 +721,16 @@ export async function health(env) {
 
 async function consumeNotificationBatch(batch, env) {
   for (const message of batch.messages) {
+    if (message.body?.kind === "prepare-summary") {
+      try {
+        await runDailySummary(env, new Date(message.body.scheduledAt));
+        message.ack();
+      } catch (error) {
+        console.error("Daily summary preparation failed", String(error));
+        message.retry({ delaySeconds: 60 });
+      }
+      continue;
+    }
     if (message.body?.kind === "summary") {
       const deliveryId = Number(message.body?.deliveryId);
       const delivery = Number.isFinite(deliveryId)
@@ -755,15 +789,13 @@ async function consumeNotificationBatch(batch, env) {
 export default {
   async scheduled(controller, env, ctx) {
     const scheduledAt = new Date(controller.scheduledTime);
-    if (controller.cron === DAILY_SUMMARY_CRON) {
-      ctx.waitUntil(runDailySummary(env, scheduledAt));
-    } else {
-      const cycle = runSensorCycle(env, scheduledAt);
-      // Reuse the five-minute trigger. Probe after the cycle has closed, even on error.
-      ctx.waitUntil(scheduledAt.getUTCMinutes() === 15
-        ? cycle.finally(() => dispatchHealth(env, scheduledAt))
-        : cycle);
-    }
+    // Ignore the retired daily trigger during Cloudflare schedule propagation.
+    if (controller.cron !== "*/5 * * * *") return;
+    const cycle = runSensorCycle(env, scheduledAt);
+    ctx.waitUntil(cycle.finally(() => Promise.all([
+      scheduleDailySummary(env, scheduledAt),
+      scheduledAt.getUTCMinutes() === 15 && dispatchHealth(env, scheduledAt),
+    ])));
   },
 
   async queue(batch, env) {

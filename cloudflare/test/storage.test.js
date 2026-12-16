@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+import worker, { scheduleDailySummary } from "../src/index.js";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 import {
@@ -356,4 +357,65 @@ test("daily summary deliveries are idempotent per date and channel", async () =>
   } finally {
     await close();
   }
+});
+
+test("five-minute schedule catches up the Shanghai summary without duplicate channel sends", async () => {
+  const { db, close } = await database();
+  const queued = [];
+  const env = {
+    DB: db, SHADOW_MODE: "false",
+    FEISHU_WEBHOOK_URL: "mock", FEISHU_ALERT_WEBHOOK_URL: "alerts-only",
+    PUSHPLUS_TOKEN: "mock", PUSHPLUS_CHANNELS: "wechat,clawbot",
+    NOTIFICATION_QUEUE: { send: async body => queued.push(body) },
+  };
+  const tick = iso => scheduleDailySummary(env, new Date(iso));
+  const prepare = async body => {
+    let acked = false;
+    await worker.queue({messages: [{
+      body, ack() { acked = true; }, retry() { assert.fail("unexpected retry"); },
+    }]}, env);
+    assert.equal(acked, true);
+  };
+  try {
+    await tick("2026-12-31T16:05:06Z");
+    await scheduleDailySummary({...env, SHADOW_MODE:"true"}, new Date("2026-12-31T16:10:06Z"));
+    assert.equal(queued.length, 0);
+    await tick("2026-12-31T16:10:06Z");
+    assert.equal(queued.shift().kind, "prepare-summary"); // simulate lost message
+    await tick("2026-12-31T16:15:06Z");
+    const job = queued.shift();
+    await Promise.all([prepare(job), prepare(job)]);
+    assert.equal(queued.length, 3);
+    assert.ok(queued.every(item => item.kind === "summary"));
+    assert.equal(new Set(queued.map(item => item.deliveryId)).size, 3);
+    const rows = await db.prepare(
+      "SELECT summary_date, channel FROM sensor_summary_deliveries ORDER BY channel",
+    ).all();
+    assert.deepEqual(rows.results.map(row => row.channel), ["feishu", "pushplus", "pushplus:clawbot"]);
+    assert.ok(rows.results.every(row => row.summary_date === "2026-12-31"));
+    await tick("2027-01-01T05:45:06Z");
+    await prepare(job);
+    assert.equal(queued.length, 3);
+    // The first healthy tick after an overnight outage is also eligible.
+    await tick("2027-01-02T03:00:06Z");
+    assert.equal(queued.pop().kind, "prepare-summary");
+  } finally {
+    await close();
+  }
+});
+
+test("summary preparation errors retry without touching alert delivery", async () => {
+  let retries = 0;
+  await worker.queue({messages: [{
+    body: { kind:"prepare-summary", scheduledAt:"2026-12-16T16:10:06Z" },
+    ack() { assert.fail("failed job should not be acknowledged"); },
+    retry(options) { assert.equal(options.delaySeconds, 60); retries++; },
+  }]}, { DB: { prepare() { throw new Error("simulated D1 interruption"); } } });
+  assert.equal(retries, 1);
+});
+
+test("the retired 00:07 timer cannot create a sensor cycle during propagation", async () => {
+  await worker.scheduled({
+    cron: "7 16 * * *", scheduledTime: Date.parse("2026-12-16T16:07:00Z"),
+  }, {}, {waitUntil() { assert.fail("retired cron ran"); }});
 });

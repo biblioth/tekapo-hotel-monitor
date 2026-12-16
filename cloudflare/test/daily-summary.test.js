@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 
 import { dailyCycleCoverage, previousShanghaiDay } from "../src/index.js";
 
-test("00:07 Asia/Shanghai summarizes the preceding local calendar day", () => {
-  const day = previousShanghaiDay(new Date("2026-09-16T16:07:00Z"));
+test("00:10 Asia/Shanghai summarizes the preceding local calendar day", () => {
+  const day = previousShanghaiDay(new Date("2026-09-16T16:10:00Z"));
   assert.deepEqual(day, {
     label: "2026-09-16",
     start: "2026-09-15T16:00:00.000Z",
@@ -13,7 +13,7 @@ test("00:07 Asia/Shanghai summarizes the preceding local calendar day", () => {
 });
 
 test("activation day expects only cycles after the first production cycle", () => {
-  const day = previousShanghaiDay(new Date("2026-09-16T16:07:00Z"));
+  const day = previousShanghaiDay(new Date("2026-09-16T16:10:00Z"));
   const coverage = dailyCycleCoverage(day, {
     total: 101,
     first_cycle_ever_at: "2026-09-16T07:35:35.000Z",
@@ -33,7 +33,7 @@ test("activation day expects only cycles after the first production cycle", () =
 });
 
 test("later days still detect material gaps against all 288 cycles", () => {
-  const day = previousShanghaiDay(new Date("2026-09-17T16:07:00Z"));
+  const day = previousShanghaiDay(new Date("2026-09-17T16:10:00Z"));
   const coverage = dailyCycleCoverage(day, {
     total: 270,
     first_cycle_ever_at: "2026-09-16T07:35:35.000Z",
