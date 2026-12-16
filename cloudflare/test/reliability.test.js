@@ -68,11 +68,11 @@ test("timeout retries exactly once with a fresh signal, 403/429 never retry", as
   }
 });
 
-test("hourly watchdog dispatch opts into controls only at 09:17 Shanghai and respects shadow", async () => {
+test("hourly watchdog dispatch opts into controls only at 09:15 Shanghai and respects shadow", async () => {
   const sent = [];
   const fetcher = (url, opts) => { sent.push(JSON.parse(opts.body)); return {status:204}; };
   for (const hour of [0,1,2]) {
-    await dispatchHealth({GITHUB_TOKEN:"testing"}, new Date(Date.UTC(2026,11,16,hour,17)), fetcher);
+    await dispatchHealth({GITHUB_TOKEN:"testing"}, new Date(Date.UTC(2026,11,16,hour,15)), fetcher);
   }
   await dispatchHealth({SHADOW_MODE:"true"}, new Date(), fetcher);
   assert.deepEqual(sent.map(x=>x.client_payload.control), [false,true,false]);

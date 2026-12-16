@@ -169,8 +169,8 @@ the fallback must remain active for an extended period.
   stuck for 45 minutes, notification delivery is stuck for two hours, or no
   notification channel is configured. Shadow mode intentionally checks only
   the sensor path.
-- Cloudflare dispatches the GitHub health workflow at minute 17. The GitHub
-  schedule at minute 27 remains independent. At 01:17 UTC the workflow also
+- Cloudflare dispatches the GitHub health workflow at minute 15. The GitHub
+  schedule at minute 27 remains independent. At 01:15 UTC the workflow also
   probes up to two future Tuesdays with no callback, storage or alert secrets.
   Two failed probes fail the controls job. No positive result produces a warning. A non-200 response fails the workflow and preserves the response
   as an artifact, so a total Worker/Cron outage is still externally visible.

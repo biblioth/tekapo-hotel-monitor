@@ -755,12 +755,14 @@ async function consumeNotificationBatch(batch, env) {
 export default {
   async scheduled(controller, env, ctx) {
     const scheduledAt = new Date(controller.scheduledTime);
-    if (controller.cron === "17 * * * *") {
-      ctx.waitUntil(dispatchHealth(env, scheduledAt));
-    } else if (controller.cron === DAILY_SUMMARY_CRON) {
+    if (controller.cron === DAILY_SUMMARY_CRON) {
       ctx.waitUntil(runDailySummary(env, scheduledAt));
     } else {
-      ctx.waitUntil(runSensorCycle(env, scheduledAt));
+      const cycle = runSensorCycle(env, scheduledAt);
+      // Reuse the five-minute trigger. Probe after the cycle has closed, even on error.
+      ctx.waitUntil(scheduledAt.getUTCMinutes() === 15
+        ? cycle.finally(() => dispatchHealth(env, scheduledAt))
+        : cycle);
     }
   },
 
